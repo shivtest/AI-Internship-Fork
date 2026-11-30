@@ -3,6 +3,7 @@
 import time
 from pathlib import Path
 
+import openai
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from openai import OpenAI
@@ -12,9 +13,16 @@ from pydantic import BaseModel, Field, ValidationError
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(_ENV_PATH)
 
+OPENAI_TIMEOUT_S = 30.0  # per-request timeout for OpenAI calls
+OPENAI_MAX_RETRIES = 2  # SDK-level retries for transient network/server errors
+SCHEMA_RETRY_BACKOFF_S = 0.5  # pause before re-asking after a schema failure
+
 # Reuse one client so TLS handshakes are not repeated on every request.
 app = FastAPI()
-client = OpenAI()  # Reads OPENAI_API_KEY from the environment; never hardcode keys.
+# Reads OPENAI_API_KEY from the environment; never hardcode keys.
+# timeout: fail a hung call after 30s instead of the SDK default (~10 min).
+# max_retries: the SDK retries connection errors, 408/409/429 and 5xx with backoff.
+client = OpenAI(timeout=OPENAI_TIMEOUT_S, max_retries=OPENAI_MAX_RETRIES)
 
 # Stage 4 default — strong general model; swap at request time for the live demo.
 DEFAULT_MODEL = "gpt-4o"
@@ -122,11 +130,13 @@ def ask(body: AskRequest) -> AskResponse:
     model = body.model or DEFAULT_MODEL
     last_error: str | None = None
 
+    # Timed once, outside the loop, so latency_ms is what the caller actually waited
+    # (including any failed attempt and the backoff before the retry).
+    start = time.perf_counter()
+
     # Stage 3: one retry keeps the logic legible while still protecting callers.
     for attempt in range(2):
         try:
-            start = time.perf_counter()
-
             # First attempt with force_bad uses the unsafe path; retry uses structured output.
             use_bad_path = body.force_bad and attempt == 0
             if use_bad_path:
@@ -149,8 +159,29 @@ def ask(body: AskRequest) -> AskResponse:
                 cost_usd=round(cost_usd, 6),
             )
         except (ValidationError, ValueError) as exc:
+            # Bad model output: worth one more try after a short pause.
             last_error = str(exc)
+            if attempt == 0:
+                time.sleep(SCHEMA_RETRY_BACKOFF_S)
             continue
+        except openai.APITimeoutError:
+            # Not retried here: the SDK already retried, and re-asking a slow upstream
+            # would stack timeouts. Must come before APIConnectionError/APIError.
+            raise HTTPException(
+                status_code=504,
+                detail=f"OpenAI did not respond within {OPENAI_TIMEOUT_S:.0f}s.",
+            )
+        except openai.APIStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"OpenAI returned HTTP {exc.status_code} ({type(exc).__name__}).",
+            )
+        except openai.APIError as exc:
+            # Connection failures and other upstream errors without a status code.
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not complete the OpenAI request ({type(exc).__name__}).",
+            )
 
     # Clean failure — never leak a half-parsed response to the client.
     raise HTTPException(

@@ -10,6 +10,8 @@ import httpx
 import streamlit as st
 
 WORKDIR_CMD = "ai-engineering-bootcamp-v2/week-1"  # path from repo root
+HOSTED_URL = "https://ai-internship-fork.onrender.com"
+LOCAL_URL = "http://127.0.0.1:8000"
 
 STAGES = [
     {
@@ -107,7 +109,17 @@ st.set_page_config(page_title="Week 1 /ask Demo", layout="wide")
 st.title("Week 1 — `/ask` Demo Runner")
 st.caption("One page, five sections. Copy the commands below, start the matching server, then hit **Run test**.")
 
-base_url = st.sidebar.text_input("API base URL", "http://127.0.0.1:8000")
+target = st.sidebar.radio("API target", ["Hosted (Render)", "Local"], index=0)
+base_url = st.sidebar.text_input(
+    "API base URL",
+    HOSTED_URL if target.startswith("Hosted") else LOCAL_URL,
+    key=f"base_url_{target}",  # separate key so switching target resets the URL
+)
+if target.startswith("Hosted"):
+    st.sidebar.caption(
+        "The hosted app runs stage 5. Other tabs will still work, but their "
+        "fields may not match. The first call can take ~30-60s if Render is asleep."
+    )
 
 st.sidebar.markdown("### Run this page")
 st.sidebar.code(
